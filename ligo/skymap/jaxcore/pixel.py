@@ -118,7 +118,7 @@ def toa_errors(theta, phi, gmst, locs, toas):
         Time delay offsets.
     """
     n = ang2vec(theta, phi - gmst)
-    dot = jnp.dot(locs, n)
+    dot = jnp.sum(locs * n, axis=1)
     dt = toas + dot
     return dt
 
@@ -214,6 +214,7 @@ def compute_pixel_core(
     F,
     snrs_interp,
     sample_mask,
+    offset,
     integrator_idx,
     ntwopsi,
     rescale_loglikelihood,
@@ -231,6 +232,8 @@ def compute_pixel_core(
          Interpolated SNR values at this sky position, shape (nsamples, nifo).s
      sample_mask : array_like
          Mask indicating active SNR samples.
+     offset : float
+         Constant subtracted from the log-likelihood before accumulation.
      responses : array_like
          Detector tensor responses.
     integrator_idx : tuple
@@ -245,8 +248,14 @@ def compute_pixel_core(
      array_like
          Log of the marginalized likelihood for this pixel, for each integrator.
 
+     Notes
+     -----
+     Polarization angles that differ by pi in twopsi give identical terms, so
+     for even ntwopsi only the first half is evaluated and counted twice.
+
     """
-    twopsi_vals = (2 * jnp.pi / ntwopsi) * jnp.arange(ntwopsi)
+    ntwopsi_eval = ntwopsi // 2 if ntwopsi % 2 == 0 else ntwopsi
+    twopsi_vals = (2 * jnp.pi / ntwopsi) * jnp.arange(ntwopsi_eval)
     exp_i_twopsi_vals = jnp.exp(1j * twopsi_vals)
 
     u_vals = u_points_weights[:, 0]
@@ -294,6 +303,7 @@ def compute_pixel_core(
                     b,
                     logp_broadcast,
                     logb,
+                    offset,
                 )
                 for funcs, limits in zip(integrator_funcs, integrator_limits)
             ]
@@ -315,10 +325,31 @@ def compute_pixel_core(
     )
 
     # Return final accumulated log-sum-exp
-    accum_reduced = compute_twopsi_u(jnp.arange(ntwopsi))
+    accum_reduced = compute_twopsi_u(jnp.arange(ntwopsi_eval))
     return vmap(compute_accum_logsumexp, in_axes=-1)(
         accum_reduced.reshape(-1, len(integrator_idx))
-    )
+    ) + jnp.log(ntwopsi / ntwopsi_eval)
+
+
+@jit
+def compute_offset(snrs_interp, rescale_loglikelihood):
+    """
+    Compute an upper bound on the leading term of the log-likelihood.
+
+    Parameters
+    ----------
+    snrs_interp : array_like
+        Interpolated SNR values at this sky position, shape (nsamples, nifo).
+    rescale_loglikelihood : float
+        Factor for log-likelihood normalization.
+
+    Returns
+    -------
+    float
+        Largest value that (0.5 * b / p)**2 can take for this pixel.
+    """
+    snr2 = jnp.sum(jnp.real(snrs_interp) ** 2 + jnp.imag(snrs_interp) ** 2, axis=1)
+    return 0.5 * rescale_loglikelihood**2 * jnp.max(snr2)
 
 
 @jit
@@ -380,11 +411,19 @@ def bsm_pixel_prob_jax(
     dt = toa_errors(theta, phi, gmst, locations, epochs)
     snrs_interp = compute_snrs_interp(snrs, dt, sample_rate, sample_mask)
 
+    offset = compute_offset(snrs_interp, rescale_loglikelihood)
     result = compute_pixel_core(
-        integrators, F, snrs_interp, sample_mask, (0,), ntwopsi, rescale_loglikelihood
+        integrators,
+        F,
+        snrs_interp,
+        sample_mask,
+        offset,
+        (0,),
+        ntwopsi,
+        rescale_loglikelihood,
     )
 
-    return px.at[0].set(result[0])
+    return px.at[0].set(offset).at[1].set(result[0])
 
 
 @jit
@@ -447,11 +486,18 @@ def bsm_pixel_dist_jax(
     snrs_interp = compute_snrs_interp(snrs, dt, sample_rate, sample_mask)
 
     result1, result2 = compute_pixel_core(
-        integrators, F, snrs_interp, sample_mask, (1, 2), ntwopsi, rescale_loglikelihood
+        integrators,
+        F,
+        snrs_interp,
+        sample_mask,
+        px[0],
+        (1, 2),
+        ntwopsi,
+        rescale_loglikelihood,
     )
 
-    px = px.at[1].set(result1)
-    px = px.at[2].set(result2)
+    px = px.at[2].set(result1)
+    px = px.at[3].set(result2)
     return px
 
 
@@ -514,6 +560,15 @@ def bsm_pixel_accum_jax(
     dt = toa_errors(theta, phi, gmst, locations, epochs)
     snrs_interp = compute_snrs_interp(snrs, dt, sample_rate, sample_mask)
 
-    return compute_pixel_core(
-        integrators, F, snrs_interp, sample_mask, (0,), ntwopsi, rescale_loglikelihood
-    )[0]
+    offset = compute_offset(snrs_interp, rescale_loglikelihood)
+    result = compute_pixel_core(
+        integrators,
+        F,
+        snrs_interp,
+        sample_mask,
+        offset,
+        (0,),
+        ntwopsi,
+        rescale_loglikelihood,
+    )
+    return offset + result[0]

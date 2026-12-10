@@ -105,7 +105,7 @@ def bayestar_pixels_sort_prob(uniqs, pixels):
     uniqs : array_like
         UNIQ index array.
     pixels : array_like
-        Pixel array with log-probability in column 0.
+        Pixel array with the log-probability split over columns 0 and 1.
 
     Returns
     -------
@@ -114,7 +114,7 @@ def bayestar_pixels_sort_prob(uniqs, pixels):
     """
 
     def compute_score(uniq, pixel):
-        logp = pixel[0]
+        logp = pixel[0] + pixel[1]
         order = uniq2order64(uniq)
         return jnp.where(uniq > 0, logp - 2 * jnp.log(2) * order, -jnp.inf)
 
@@ -160,7 +160,7 @@ def bsm_jax(
     locations,
     horizons,
     rescale_loglikelihood,
-    bs=24,
+    bs=96,
 ):
     """
     Compute Bayesian sky localization and distance posteriors.
@@ -226,7 +226,7 @@ def bsm_jax(
     length = npix0 + nrefine * 3 * (npix0 // 4)
     uniqs = jnp.zeros(length, dtype=jnp.int32)
     uniqs = uniqs.at[-npix0:].set(nest2uniq64(order0, jnp.arange(npix0)))
-    pixels = jnp.zeros((length, 3))
+    pixels = jnp.zeros((length, 4))
 
     # Compute the coherent probability map
     # and incoherent evidence at the lowest order
@@ -343,25 +343,26 @@ def bsm_jax(
     # --- DONE SECTION ---
 
     # Rescale so that log(max) = 0
-    max_logp = pixels[length - 1, 0]
-    pixels = pixels.at[:].add(-max_logp)
+    max_logp = pixels[length - 1, 0] + pixels[length - 1, 1]
+    pixels = pixels.at[:, 1:].add(-pixels[length - 1, 1])
+    pixels = pixels.at[:, 0].add(-pixels[length - 1, 0])
 
     # Determine normalization of map
     pixareas = vmap(uniq2pixarea64)(uniqs)
-    dp_unnorm = jnp.exp(pixels[:, 0]) * pixareas
+    dp_unnorm = jnp.exp(pixels[:, 0] + pixels[:, 1]) * pixareas
     norm = jnp.sum(jnp.where(dp_unnorm > 0, dp_unnorm, 0.0))
     log_evidence_coherent = jnp.log(norm) + max_logp + log_norm
     inv_norm = 1.0 / norm
 
     # Rescale, normalize, and prepare output
     def prepare_output(px):
-        logp = px[0]
+        logp = px[0] + px[1]
         prob = jnp.exp(logp) * inv_norm
-        rmean = jnp.exp(px[1] - logp)
-        rvar = jnp.exp(px[2] - logp) - rmean**2
+        rmean = jnp.exp(px[2] - px[1])
+        rvar = jnp.exp(px[3] - px[1]) - rmean**2
         rmean = jnp.where(rvar >= 0, rmean, jnp.inf)
         rstd = jnp.where(rvar >= 0, jnp.sqrt(rvar), 1.0)
-        return px.at[0].set(prob).at[1].set(rmean).at[2].set(rstd)
+        return jnp.stack([prob, rmean, rstd])
 
     pixels = vmap(prepare_output)(pixels)
 

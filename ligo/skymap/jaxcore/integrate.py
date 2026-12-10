@@ -363,7 +363,7 @@ def integrator_init(r1, r2, k, cosmology, pmax, size):
 
 @staticmethod
 @jit
-def integrator_eval(region0, region1, region2, limits, p, b, log_p, log_b):
+def integrator_eval(region0, region1, region2, limits, p, b, log_p, log_b, offset=0.0):
     """Evaluate integral at (p, b) using precomputed interpolants.
 
     Parameters
@@ -376,6 +376,8 @@ def integrator_eval(region0, region1, region2, limits, p, b, log_p, log_b):
         Parameters.
     log_p, log_b : float
         Precomputed logarithms of p and b.
+    offset : float, optional
+        Constant subtracted from the result before the interpolant is added.
 
     Returns
     -------
@@ -391,7 +393,7 @@ def integrator_eval(region0, region1, region2, limits, p, b, log_p, log_b):
     # Evaluate interpolant
     x = log_p
     y = jnp.log(2) + 2 * log_p - log_b
-    result = jnp.pow(0.5 * b / p, 2)
+    result = jnp.pow(0.5 * b / p, 2) - offset
     result += jnp.where(
         y >= ymax,
         cubic_interp_eval(x, f1, t01, length1, a1),
@@ -402,4 +404,4 @@ def integrator_eval(region0, region1, region2, limits, p, b, log_p, log_b):
         ),
     )
 
-    return jnp.where(p > 0, result, p0_limit)
+    return jnp.where(p > 0, result, p0_limit - offset)
