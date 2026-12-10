@@ -1,5 +1,5 @@
 #
-# Copyright (C) 2012-2025  Leo Singer
+# Copyright (C) 2012-2026  Leo Singer
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -690,7 +690,7 @@ class AutoScaledWCSAxes(WCSAxes):
         hdu_in, order, nested, field, smooth :
             Extra arguments for `reproject.reproject_from_healpix`
         kwargs :
-            Extra keyword arguments for `matplotlib.axes.Axes.contour`
+            Extra keyword arguments for `matplotlib.axes.Axes.imshow`
 
         Returns
         -------
