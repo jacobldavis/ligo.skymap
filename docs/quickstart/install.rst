@@ -84,7 +84,6 @@ You are now ready to get started using `ligo.skymap`.
           *  `tqdm <https://tqdm.github.io>`_ ≥ 4.27.0
           *  `pytz <http://pytz.sourceforge.net>`_
           *  `jax <https://docs.jax.dev/en/latest/>`_ ≥ 0.4.38
-          *  `quadax <https://quadax.readthedocs.io/en/latest/>`_ ≥ 0.2.8
 
           The following packages are optional for specific features.
 

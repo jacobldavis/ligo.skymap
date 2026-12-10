@@ -16,9 +16,9 @@
 #
 
 import jax.numpy as jnp
+import numpy as np
 from jax import jit, vmap
 from jax.scipy.special import i0e
-from quadax import GaussKronrodRule
 
 from ligo.skymap.jaxcore.cosmology import (
     dVC_dVL_data,
@@ -153,6 +153,8 @@ def log_dVC_dVL(DL, x_knots, coeffs):
 
 # --- INTEGRATOR ---
 
+r_points, r_weights = map(jnp.array, np.polynomial.legendre.leggauss(64))
+
 
 @jit
 def log_radial_integrand(r, p, b, k, cosmology, x_knots, coeffs, scale=0):
@@ -285,13 +287,10 @@ def log_radial_integral(xmin, ymin, ix, iy, d, r1, r2, k, cosmology):
         return radial_integrand(r, p, b, k, cosmology, x_knots, coeffs, -log_offset)
 
     log_breakpoints = jnp.log(breakpoints)
-    result = jnp.sum(
-        vmap(
-            lambda t1, t2: GaussKronrodRule(61).integrate(
-                lambda t: integrand(jnp.exp(t)) * jnp.exp(t), t1, t2, ()
-            )[0]
-        )(log_breakpoints[:-1], log_breakpoints[1:])
-    )
+    centers = 0.5 * (log_breakpoints[1:] + log_breakpoints[:-1])
+    half_widths = 0.5 * (log_breakpoints[1:] - log_breakpoints[:-1])
+    r = jnp.exp(centers[:, None] + half_widths[:, None] * r_points[None, :])
+    result = jnp.sum(half_widths[:, None] * r_weights[None, :] * integrand(r) * r)
 
     return jnp.log(result) + log_offset
 
