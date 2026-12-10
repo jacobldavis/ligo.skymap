@@ -165,14 +165,14 @@ def compute_snrs_interp(snrs, dt, sample_rate, sample_mask):
         Interpolated SNR value, or 0 outside valid range.
     """
     isamples = jnp.arange(snrs.shape[1])
+    nsamples = jnp.sum(sample_mask)
 
-    tt = isamples[None, :] - dt[:, None] * sample_rate - 0.5 * (snrs.shape[1] - 1)
+    tt = isamples[None, :] - dt[:, None] * sample_rate - 0.5 * (nsamples - 1)
 
     i = jnp.floor(tt).astype(jnp.int32)
     f = jnp.float32(tt - jnp.floor(tt))
 
-    valid_samples = sample_mask[i] * sample_mask[i - 1] * sample_mask[i + 1] * sample_mask[i + 2]
-    cond = (i >= 1) & (i < snrs.shape[1] - 2) & (valid_samples > 0)
+    cond = (i >= 1) & (i < nsamples - 2)
 
     n_detectors = snrs.shape[0]
     detector_indices = jnp.arange(n_detectors)[:, None]
@@ -213,6 +213,7 @@ def compute_pixel_core(
     integrators,
     F,
     snrs_interp,
+    sample_mask,
     integrator_idx,
     ntwopsi,
     rescale_loglikelihood,
@@ -228,10 +229,12 @@ def compute_pixel_core(
          Complex antenna response factors for each detector, shape (nifo,).
      snrs_interp : array_like
          Interpolated SNR values at this sky position, shape (nsamples, nifo).s
+     sample_mask : array_like
+         Mask indicating active SNR samples.
      responses : array_like
          Detector tensor responses.
-    integrator_idx : int
-         Which integrator to use (0 for probability, 1-2 for distance moments).
+    integrator_idx : tuple
+         Which integrators to use (0 for probability, 1-2 for distance moments).
      ntwopsi : int
          Number of polarization angles (typically 32).
      rescale_loglikelihood : float
@@ -240,7 +243,7 @@ def compute_pixel_core(
      Returns
      -------
      array_like
-         Log of the marginalized likelihood for this pixel.
+         Log of the marginalized likelihood for this pixel, for each integrator.
 
     """
     twopsi_vals = (2 * jnp.pi / ntwopsi) * jnp.arange(ntwopsi)
@@ -255,8 +258,8 @@ def compute_pixel_core(
     # Pre-compute antenna-response for all twopsi values
     tmp = F[None, :] * jnp.conj(exp_i_twopsi_vals[:, None])
 
-    integrator_funcs = integrators[0][integrator_idx]
-    integrator_limits = integrators[1][integrator_idx]
+    integrator_funcs = [integrators[0][idx] for idx in integrator_idx]
+    integrator_limits = [integrators[1][idx] for idx in integrator_idx]
 
     # Compute contribution for one (twopsi, u) pair across all samples
     def compute_for_twopsi_u(twopsi_idx, u_idx):
@@ -280,34 +283,42 @@ def compute_pixel_core(
         logp_broadcast = jnp.full(n_samples, logp)
 
         # Evaluate integrator
-        val = integrator_eval(
-            integrator_funcs[0],
-            integrator_funcs[1],
-            integrator_funcs[2],
-            integrator_limits,
-            p_broadcast,
-            b,
-            logp_broadcast,
-            logb,
+        val = jnp.stack(
+            [
+                integrator_eval(
+                    funcs[0],
+                    funcs[1],
+                    funcs[2],
+                    limits,
+                    p_broadcast,
+                    b,
+                    logp_broadcast,
+                    logb,
+                )
+                for funcs, limits in zip(integrator_funcs, integrator_limits)
+            ]
         )
 
         # Add quadrature weight
         result = jnp.where(
             jnp.isfinite(val), val + u_log_weights[u_idx], u_log_weights[u_idx]
         )
+        result = jnp.where(sample_mask > 0, result, -jnp.inf)
 
-        return compute_accum_logsumexp(result)
+        return vmap(compute_accum_logsumexp)(result)
 
     # Vectorize over u and twopsi
     compute_twopsi_u = vmap(
-        lambda twopsi_idx: vmap(
-            lambda u_idx: compute_for_twopsi_u(twopsi_idx, u_idx)
-        )(jnp.arange(nu))
+        lambda twopsi_idx: vmap(lambda u_idx: compute_for_twopsi_u(twopsi_idx, u_idx))(
+            jnp.arange(nu)
+        )
     )
 
     # Return final accumulated log-sum-exp
     accum_reduced = compute_twopsi_u(jnp.arange(ntwopsi))
-    return compute_accum_logsumexp(accum_reduced.ravel())
+    return vmap(compute_accum_logsumexp, in_axes=-1)(
+        accum_reduced.reshape(-1, len(integrator_idx))
+    )
 
 
 @jit
@@ -370,10 +381,10 @@ def bsm_pixel_prob_jax(
     snrs_interp = compute_snrs_interp(snrs, dt, sample_rate, sample_mask)
 
     result = compute_pixel_core(
-        integrators, F, snrs_interp, 0, ntwopsi, rescale_loglikelihood
+        integrators, F, snrs_interp, sample_mask, (0,), ntwopsi, rescale_loglikelihood
     )
 
-    return px.at[1].set(result)
+    return px.at[0].set(result[0])
 
 
 @jit
@@ -435,15 +446,12 @@ def bsm_pixel_dist_jax(
     dt = toa_errors(theta, phi, gmst, locations, epochs)
     snrs_interp = compute_snrs_interp(snrs, dt, sample_rate, sample_mask)
 
-    result1 = compute_pixel_core(
-        integrators, F, snrs_interp, 1, ntwopsi, rescale_loglikelihood
-    )
-    result2 = compute_pixel_core(
-        integrators, F, snrs_interp, 2, ntwopsi, rescale_loglikelihood
+    result1, result2 = compute_pixel_core(
+        integrators, F, snrs_interp, sample_mask, (1, 2), ntwopsi, rescale_loglikelihood
     )
 
-    px = px.at[2].set(result1)
-    px = px.at[3].set(result2)
+    px = px.at[1].set(result1)
+    px = px.at[2].set(result2)
     return px
 
 
@@ -507,5 +515,5 @@ def bsm_pixel_accum_jax(
     snrs_interp = compute_snrs_interp(snrs, dt, sample_rate, sample_mask)
 
     return compute_pixel_core(
-        integrators, F, snrs_interp, 0, ntwopsi, rescale_loglikelihood
-    )
+        integrators, F, snrs_interp, sample_mask, (0,), ntwopsi, rescale_loglikelihood
+    )[0]

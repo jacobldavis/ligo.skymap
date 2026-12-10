@@ -34,8 +34,7 @@ from ligo.skymap.jaxcore.pixel import (
     bsm_pixel_prob_jax,
 )
 
-_MAX_NIFOS = 5
-_MAX_NSAMPLES = 1000
+_NSAMPLES_BLOCK = 64
 
 
 @jit
@@ -63,12 +62,14 @@ def logsumexp(accum, log_weight):
 
 
 @partial(jit, static_argnames=["last_n"])
-def bayestar_pixels_refine(pixels, last_n):
+def bayestar_pixels_refine(uniqs, pixels, last_n):
     """
-    Allocates new space for the core function.
+    Split the last_n pixels into 4 children each, consuming unused rows.
 
     Parameters
     ----------
+    uniqs : array_like
+        Input UNIQ index array, with unused rows (UNIQ 0) at the front.
     pixels : array_like
         Input pixel array.
     last_n : int
@@ -77,80 +78,73 @@ def bayestar_pixels_refine(pixels, last_n):
     Returns
     -------
     tuple
-        Refined pixel array and new length.
+        Refined UNIQ index array and pixel array.
     """
     length = pixels.shape[0]
     prefix_len = length - last_n
-    parent_start_idx = prefix_len
 
-    parent_indices = jnp.arange(last_n) + parent_start_idx
-    parent_uniqs = pixels[parent_indices, 0]
+    parent_uniqs = uniqs[prefix_len:]
 
     # Generate all children
     child_uniqs = (4 * parent_uniqs[:, None] + jnp.arange(4)).ravel()
-    child_pixels = jnp.column_stack(
-        [child_uniqs, jnp.zeros((4 * last_n, 3), dtype=pixels.dtype)]
-    )
+    child_pixels = jnp.zeros((4 * last_n, pixels.shape[1]), dtype=pixels.dtype)
 
-    result = jnp.concatenate([pixels[:prefix_len], child_pixels], axis=0)
-    new_length = length + 3 * last_n
+    uniqs = jnp.concatenate([uniqs[3 * last_n : prefix_len], child_uniqs])
+    pixels = jnp.concatenate([pixels[3 * last_n : prefix_len], child_pixels], axis=0)
 
-    return result, new_length
+    return uniqs, pixels
 
 
 @jit
-def bayestar_pixels_sort_prob(pixels):
+def bayestar_pixels_sort_prob(uniqs, pixels):
     """
     Sort pixels in ascending order of posterior probability.
 
     Parameters
     ----------
+    uniqs : array_like
+        UNIQ index array.
     pixels : array_like
-        Pixel array with log-probability in column 1.
+        Pixel array with log-probability in column 0.
 
     Returns
     -------
-    array_like
-        Sorted pixel array.
+    tuple
+        Sorted UNIQ index array and pixel array.
     """
 
-    def compute_score(pixel):
-        uniq = pixel[0]
-        logp = pixel[1]
+    def compute_score(uniq, pixel):
+        logp = pixel[0]
         order = uniq2order64(uniq)
-        return logp - 2 * jnp.log(2) * order
+        return jnp.where(uniq > 0, logp - 2 * jnp.log(2) * order, -jnp.inf)
 
-    scores = vmap(compute_score)(pixels)
+    scores = vmap(compute_score)(uniqs, pixels)
     sorted_indices = jnp.argsort(scores)
-    sorted_pixels = pixels[sorted_indices]
-    return sorted_pixels
+    return uniqs[sorted_indices], pixels[sorted_indices]
 
 
 @jit
-def bayestar_pixels_sort_uniq(pixels):
+def bayestar_pixels_sort_uniq(uniqs, pixels):
     """
     Sort pixels by HEALPix UNIQ index.
 
     Parameters
     ----------
+    uniqs : array_like
+        UNIQ index array.
     pixels : array_like
         Pixel array.
 
     Returns
     -------
-    array_like
-        Sorted array.
+    tuple
+        Sorted UNIQ index array and pixel array.
     """
-
-    def get_uniq(i):
-        return pixels[i, 0]
-
-    uniq = vmap(get_uniq)(jnp.arange(pixels.shape[0]))
-    sorted_indices = jnp.argsort(uniq)
-    return pixels[sorted_indices]
+    sorted_indices = jnp.argsort(uniqs)
+    return uniqs[sorted_indices], pixels[sorted_indices]
 
 
-@jit
+@partial(jit, static_argnames=["bs"])
 def bsm_jax(
     min_distance,
     max_distance,
@@ -205,7 +199,8 @@ def bsm_jax(
     Returns
     -------
     tuple
-        Pixel array with posterior, mean, std distance + log Bayes factors.
+        UNIQ indices + pixel array with posterior, mean, std distance
+        + log Bayes factors.
     """
     # Initialize integrators
     pmax = jnp.sqrt(0.5 * jnp.sum(jnp.square(horizons))) * rescale_loglikelihood
@@ -227,15 +222,17 @@ def bsm_jax(
     order0 = 4
     nside = 2**order0
     npix0 = 12 * nside * nside
-    pixels = vmap(
-        lambda ipix: jnp.concatenate(
-            [jnp.array([nest2uniq64(order0, ipix)]), jnp.zeros(3)]
-        )
-    )(jnp.arange(npix0))
+    nrefine = 7
+    length = npix0 + nrefine * 3 * (npix0 // 4)
+    uniqs = jnp.zeros(length, dtype=jnp.int32)
+    uniqs = uniqs.at[-npix0:].set(nest2uniq64(order0, jnp.arange(npix0)))
+    pixels = jnp.zeros((length, 3))
 
     # Compute the coherent probability map
     # and incoherent evidence at the lowest order
-    log_norm = -jnp.log(2 * (2 * jnp.pi) * (4 * jnp.pi) * ntwopsi * snrs.shape[1])
+    log_norm = -jnp.log(
+        2 * (2 * jnp.pi) * (4 * jnp.pi) * ntwopsi * jnp.sum(sample_mask)
+    )
     log_norm -= integrator_eval(
         regions[0][0],
         regions[0][1],
@@ -248,10 +245,10 @@ def bsm_jax(
     )
     accum = jnp.zeros((npix0, epochs.shape[0]))
 
-    def update_pixel_row(px_row):
+    def update_pixel_row(uniq, px_row):
         return bsm_pixel_prob_jax(
             integrators_values,
-            px_row[0],
+            uniq,
             px_row,
             gmst,
             ifo_mask,
@@ -265,12 +262,12 @@ def bsm_jax(
             rescale_loglikelihood,
         )
 
-    def update_acc_row(px_row, iifo):
+    def update_acc_row(uniq, iifo):
         return bsm_pixel_accum_jax(
             integrators_values,
-            px_row[0],
+            uniq,
             gmst,
-            ifo_mask,
+            lax.dynamic_slice(ifo_mask, (iifo,), (1,)),
             sample_mask,
             sample_rate,
             lax.dynamic_slice(epochs, (iifo,), (1,)),
@@ -283,52 +280,48 @@ def bsm_jax(
             rescale_loglikelihood,
         )
 
-    def run_all_vmap(pixels, accum):
+    def run_all_vmap(uniqs, pixels, accum):
         pixels_new_rows = lax.map(
-            lambda px_row: update_pixel_row(px_row), pixels, batch_size=bs
+            lambda row: update_pixel_row(*row),
+            (uniqs[-npix0:], pixels[-npix0:]),
+            batch_size=bs,
         )
-        pixels = pixels.at[:].set(pixels_new_rows)
+        pixels = pixels.at[-npix0:].set(pixels_new_rows)
 
-        def update_incoherent(px):
-            return vmap(lambda i: update_acc_row(px, i))(jnp.arange(epochs.shape[0]))
+        def update_incoherent(uniq):
+            return vmap(lambda i: update_acc_row(uniq, i))(jnp.arange(epochs.shape[0]))
 
-        accum = lax.map(update_incoherent, pixels, batch_size=bs)
+        accum = lax.map(update_incoherent, uniqs[-npix0:], batch_size=bs)
 
         return pixels, accum
 
-    pixels, accum = run_all_vmap(pixels, accum)
+    pixels, accum = run_all_vmap(uniqs, pixels, accum)
 
-    log_weight = log_norm + jnp.log(uniq2pixarea64(pixels[0, 0]))
+    log_weight = log_norm + jnp.log(uniq2pixarea64(uniqs[-1]))
     log_evidence_incoherent = logsumexp(accum, log_weight)
 
-    pixels = bayestar_pixels_sort_prob(pixels)
+    uniqs, pixels = bayestar_pixels_sort_prob(uniqs, pixels)
 
     # Adaptively refine until order=11
-    def refine_vmap(pixels):
-        pixels, length = bayestar_pixels_refine(pixels, npix0 // 4)
+    def refine_vmap(_, state):
+        uniqs, pixels = bayestar_pixels_refine(*state, npix0 // 4)
 
-        new_rows = pixels[-(npix0):]
         updated_rows = lax.map(
-            lambda px_row: update_pixel_row(px_row), new_rows, batch_size=bs
+            lambda row: update_pixel_row(*row),
+            (uniqs[-npix0:], pixels[-npix0:]),
+            batch_size=bs,
         )
         pixels = pixels.at[-(npix0):].set(updated_rows)
 
-        pixels = bayestar_pixels_sort_prob(pixels)
-        return pixels, length
+        return bayestar_pixels_sort_prob(uniqs, pixels)
 
-    pixels, length = refine_vmap(pixels)
-    pixels, length = refine_vmap(pixels)
-    pixels, length = refine_vmap(pixels)
-    pixels, length = refine_vmap(pixels)
-    pixels, length = refine_vmap(pixels)
-    pixels, length = refine_vmap(pixels)
-    pixels, length = refine_vmap(pixels)
+    uniqs, pixels = lax.fori_loop(0, nrefine, refine_vmap, (uniqs, pixels))
 
     # Evaluate distance layers
-    def update_distance_row(px):
+    def update_distance_row(uniq, px):
         return bsm_pixel_dist_jax(
             integrators_values,
-            px[0],
+            uniq,
             px,
             gmst,
             ifo_mask,
@@ -342,41 +335,41 @@ def bsm_jax(
             rescale_loglikelihood,
         )
 
-    distance_rows = lax.map(update_distance_row, pixels, batch_size=bs)
+    distance_rows = lax.map(
+        lambda row: update_distance_row(*row), (uniqs, pixels), batch_size=bs
+    )
     pixels = pixels.at[:].set(distance_rows)
 
     # --- DONE SECTION ---
 
     # Rescale so that log(max) = 0
-    max_logp = pixels[length - 1, 1]
-    pixels = pixels.at[:, 1:].add(-max_logp)
+    max_logp = pixels[length - 1, 0]
+    pixels = pixels.at[:].add(-max_logp)
 
     # Determine normalization of map
-    pixareas = vmap(lambda px: uniq2pixarea64(px[0]))(pixels)
-    dp_unnorm = jnp.exp(pixels[:, 1]) * pixareas
+    pixareas = vmap(uniq2pixarea64)(uniqs)
+    dp_unnorm = jnp.exp(pixels[:, 0]) * pixareas
     norm = jnp.sum(jnp.where(dp_unnorm > 0, dp_unnorm, 0.0))
     log_evidence_coherent = jnp.log(norm) + max_logp + log_norm
     inv_norm = 1.0 / norm
 
     # Rescale, normalize, and prepare output
     def prepare_output(px):
-        logp = px[1]
+        logp = px[0]
         prob = jnp.exp(logp) * inv_norm
-        rmean = jnp.exp(px[2] - logp)
-        rvar = jnp.exp(px[3] - logp) - rmean**2
+        rmean = jnp.exp(px[1] - logp)
+        rvar = jnp.exp(px[2] - logp) - rmean**2
         rmean = jnp.where(rvar >= 0, rmean, jnp.inf)
         rstd = jnp.where(rvar >= 0, jnp.sqrt(rvar), 1.0)
-        return px.at[1].set(prob).at[2].set(rmean).at[3].set(rstd)
+        return px.at[0].set(prob).at[1].set(rmean).at[2].set(rstd)
 
     pixels = vmap(prepare_output)(pixels)
 
     # Sort pixels by ascending NUNIQ index
-    pixels = bayestar_pixels_sort_uniq(pixels)
+    uniqs, pixels = bayestar_pixels_sort_uniq(uniqs, pixels)
 
     # Calculate log Bayes factor and return results
     log_bci = log_bsn = log_evidence_coherent
-    log_bci -= jnp.sum(
-        vmap(lambda i: log_evidence_incoherent[i])(jnp.arange(epochs.shape[0]))
-    )
+    log_bci -= jnp.sum(jnp.where(ifo_mask > 0, log_evidence_incoherent, 0.0))
 
-    return pixels, log_bci, log_bsn
+    return uniqs, pixels, log_bci, log_bsn

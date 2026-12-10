@@ -16,7 +16,7 @@
 #
 
 import jax.numpy as jnp
-from jax import jit
+from jax import jit, lax
 
 default_log_radial_integrator_size = 400
 ntwopsi = 10
@@ -75,9 +75,9 @@ def uniq2order64(uniq):
     int
         HEALPix resolution order.
     """
-    safe_uniq = jnp.where(uniq >= 4, uniq, jnp.uint32(4))
-    log2u = jnp.floor(jnp.log2(safe_uniq.astype(jnp.float32)))
-    order = (log2u.astype(jnp.uint32) >> 1) - 1
+    safe_uniq = jnp.where(uniq >= 4, uniq, 4).astype(jnp.uint32)
+    log2u = 31 - lax.clz(safe_uniq)
+    order = (log2u >> 1) - 1
     return jnp.where(uniq < 4, -1, order.astype(jnp.int32))
 
 
@@ -160,7 +160,7 @@ def split_64bit(val):
         high : uint32
             Upper 32 bits.
     """
-    val = jnp.asarray(val, dtype=jnp.uint32) 
+    val = jnp.asarray(val, dtype=jnp.uint32)
     low = val
     high = jnp.uint32(0)
     return low, high

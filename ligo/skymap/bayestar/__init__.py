@@ -486,40 +486,41 @@ def localize(
 
         jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
         jax.config.update("jax_persistent_cache_enable_xla_caches", "true")
-        from ..jaxcore.local import _MAX_NIFOS, _MAX_NSAMPLES, bsm_jax
+        from ..jaxcore.local import _NSAMPLES_BLOCK, bsm_jax
 
         # Add padding to use the compiled function
         nifos = len(toas)
         nsamples = snrs.shape[1]
+        nsamples_padded = -(-nsamples // _NSAMPLES_BLOCK) * _NSAMPLES_BLOCK
 
-        snrs_padded = np.zeros((_MAX_NIFOS, _MAX_NSAMPLES, 2), dtype=np.float32)
+        snrs_padded = np.zeros((nifos, nsamples_padded, 2), dtype=np.float32)
         snrs_padded[:nifos, :nsamples, :] = snrs
 
-        epochs_padded = np.zeros((_MAX_NIFOS,), dtype=np.float32)
+        epochs_padded = np.zeros((nifos,), dtype=np.float32)
         epochs_padded[:nifos] = toas
 
-        responses_padded = np.zeros((_MAX_NIFOS, 3, 3), dtype=np.float32)
+        responses_padded = np.zeros((nifos, 3, 3), dtype=np.float32)
         responses_padded[:nifos] = responses
 
-        locations_padded = np.zeros((_MAX_NIFOS, 3), dtype=np.float32)
+        locations_padded = np.zeros((nifos, 3), dtype=np.float32)
         locations_padded[:nifos] = locations
 
-        horizons_padded = np.zeros((_MAX_NIFOS,), dtype=np.float32)
+        horizons_padded = np.zeros((nifos,), dtype=np.float32)
         horizons_padded[:nifos] = horizons
 
-        ifo_mask = np.zeros((_MAX_NIFOS,), dtype=np.float32)
+        ifo_mask = np.zeros((nifos,), dtype=np.float32)
         ifo_mask[:nifos] = 1.0
 
-        sample_mask = np.zeros((_MAX_NSAMPLES,), dtype=np.float32)
+        sample_mask = np.zeros((nsamples_padded,), dtype=np.float32)
         sample_mask[:nsamples] = 1.0
 
         # Perform sky map calculation
-        skymap, log_bci, log_bsn = bsm_jax(
+        uniqs, skymap, log_bci, log_bsn = bsm_jax(
             min_distance,
             max_distance,
             prior_distance_power,
             cosmology,
-            gmst,
+            gmst % (2 * np.pi),
             ifo_mask,
             sample_mask,
             sample_rate,
@@ -541,10 +542,10 @@ def localize(
             ("DISTSTD", "f8"),
         ]
         structured = np.zeros(len(skymap), dtype=dtype)
-        structured["UNIQ"] = skymap[:, 0].astype(np.int64)
-        structured["PROBDENSITY"] = skymap[:, 1]
-        structured["DISTMEAN"] = skymap[:, 2]
-        structured["DISTSTD"] = skymap[:, 3]
+        structured["UNIQ"] = np.asarray(uniqs)
+        structured["PROBDENSITY"] = skymap[:, 0]
+        structured["DISTMEAN"] = skymap[:, 1]
+        structured["DISTSTD"] = skymap[:, 2]
         skymap = structured
         skymap = Table(skymap, copy=False)
         skymap.meta["log_bci"] = log_bci

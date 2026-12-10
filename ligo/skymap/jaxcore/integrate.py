@@ -16,9 +16,9 @@
 #
 
 import jax.numpy as jnp
-from jax import jit, lax, vmap
+from jax import jit, vmap
 from jax.scipy.special import i0e
-from quadax import quadgk
+from quadax import GaussKronrodRule
 
 from ligo.skymap.jaxcore.cosmology import (
     dVC_dVL_data,
@@ -223,9 +223,7 @@ def compute_breakpoints(p, b, r1, r2):
     Returns
     -------
     breakpoints : array_like
-        Array of breakpoints for adaptive integration.
-    nbreakpoints : int
-        Number of valid breakpoints.
+        Sorted array of breakpoints, clipped to the integration bounds.
     """
     eta = 0.01
     pinv = 1.0 / p
@@ -235,38 +233,10 @@ def compute_breakpoints(p, b, r1, r2):
     middle = 2 * p**2 / b
     left = 1.0 / (1.0 / middle + jnp.sqrt(-log_eta) * pinv)
     right = 1.0 / (1.0 / middle - jnp.sqrt(-log_eta) * pinv)
+    right = jnp.where(right > 0, right, r2)
 
-    breakpoints = jnp.full((5,), 0)
-    breakpoints = breakpoints.at[0].set(r1)
-    n = 1
-
-    def try_add(bp, x, n):
-        cond = jnp.logical_and(x > bp[n - 1], x < r2)
-        bp = lax.cond(cond, lambda b: b.at[n].set(x), lambda b: b, bp)
-        n = n + cond
-        return bp, n
-
-    def with_b_nonzero(args):
-        bp, n = args
-        bp, n = try_add(bp, left, n)
-        bp, n = try_add(bp, middle, n)
-        bp, n = try_add(bp, right, n)
-        bp = bp.at[n].set(r2)
-        n = n + 1
-        return bp, n
-
-    def with_b_zero(args):
-        bp, n = args
-        bp = bp.at[n].set(r2)
-        n = n + 1
-        return bp, n
-
-    # Calculate breakpoints based on b value
-    breakpoints, nbreakpoints = lax.cond(
-        b != 0, with_b_nonzero, with_b_zero, operand=(breakpoints, n)
-    )
-
-    return breakpoints, nbreakpoints
+    breakpoints = jnp.stack(jnp.broadcast_arrays(r1, left, middle, right, r2))
+    return jnp.sort(jnp.clip(breakpoints, r1, r2))
 
 
 @jit
@@ -300,7 +270,7 @@ def log_radial_integral(xmin, ymin, ix, iy, d, r1, r2, k, cosmology):
     b = 2 * (jnp.pow(p, 2)) / jnp.exp(y)
 
     # Determine breakpoints and log_offset
-    breakpoints, nbreakpoints = compute_breakpoints(p, b, r1, r2)
+    breakpoints = compute_breakpoints(p, b, r1, r2)
 
     def log_integrand(r):
         return log_radial_integrand(r, p, b, k, cosmology, x_knots, coeffs)
@@ -314,8 +284,14 @@ def log_radial_integral(xmin, ymin, ix, iy, d, r1, r2, k, cosmology):
     def integrand(r):
         return radial_integrand(r, p, b, k, cosmology, x_knots, coeffs, -log_offset)
 
-    # Adaptive quadrature
-    result, _ = quadgk(integrand, [r1, r2], epsrel=1e-8)
+    log_breakpoints = jnp.log(breakpoints)
+    result = jnp.sum(
+        vmap(
+            lambda t1, t2: GaussKronrodRule(61).integrate(
+                lambda t: integrand(jnp.exp(t)) * jnp.exp(t), t1, t2, ()
+            )[0]
+        )(log_breakpoints[:-1], log_breakpoints[1:])
+    )
 
     return jnp.log(result) + log_offset
 
@@ -347,7 +323,7 @@ def integrator_init(r1, r2, k, cosmology, pmax, size):
     alpha = 4
     p0 = jnp.where(k >= 0, 0.5 * r2, 0.5 * r1)
     xmax = jnp.log(pmax)
-    x0 = jnp.where(jnp.log(p0) > xmax, jnp.log(p0), xmax)
+    x0 = jnp.where(jnp.log(p0) < xmax, jnp.log(p0), xmax)
     xmin = x0 - (1 + jnp.sqrt(2)) * alpha
     ymax = x0 + alpha
     ymin = 2 * x0 - jnp.sqrt(2) * alpha - xmax
