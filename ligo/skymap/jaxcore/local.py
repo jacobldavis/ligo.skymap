@@ -151,8 +151,6 @@ def bsm_jax(
     prior_distance_power,
     cosmology,
     gmst,
-    ifo_mask,
-    sample_mask,
     sample_rate,
     epochs,
     snrs,
@@ -160,6 +158,8 @@ def bsm_jax(
     locations,
     horizons,
     rescale_loglikelihood,
+    ifo_mask=None,
+    sample_mask=None,
     bs=96,
 ):
     """
@@ -175,10 +175,6 @@ def bsm_jax(
         Cosmology parameters (used in distance conversions).
     gmst : float
         Greenwich Mean Sidereal Time.
-    ifo_mask : array_like
-        Mask indicating active detectors.
-    sample_mask : array_like
-        Mask indicating active SNR samples.
     sample_rate : float
         Sampling frequency in Hz.
     epochs : array_like
@@ -193,6 +189,10 @@ def bsm_jax(
         Horizon distances for each detector.
     rescale_loglikelihood : float
         Scaling factor for log-likelihood.
+    ifo_mask : array_like, optional
+        Mask indicating active detectors, if the inputs are padded.
+    sample_mask : array_like, optional
+        Mask indicating active SNR samples, if the inputs are padded.
     bs : int
         batch_size for lax.map operations
 
@@ -202,6 +202,11 @@ def bsm_jax(
         UNIQ indices + pixel array with posterior, mean, std distance
         + log Bayes factors.
     """
+    if ifo_mask is None:
+        ifo_mask = jnp.ones(epochs.shape[0])
+    if sample_mask is None:
+        sample_mask = jnp.ones(snrs.shape[1])
+
     # Initialize integrators
     pmax = jnp.sqrt(0.5 * jnp.sum(jnp.square(horizons))) * rescale_loglikelihood
     integrators = [

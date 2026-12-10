@@ -521,8 +521,6 @@ def localize(
             prior_distance_power,
             cosmology,
             gmst % (2 * np.pi),
-            ifo_mask,
-            sample_mask,
             sample_rate,
             epochs_padded,
             snrs_padded,
@@ -530,6 +528,8 @@ def localize(
             locations_padded,
             horizons_padded,
             rescale_loglikelihood,
+            ifo_mask=ifo_mask,
+            sample_mask=sample_mask,
         )
 
         # Handle NumPy conversion from JAX
