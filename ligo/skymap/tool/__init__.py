@@ -185,12 +185,11 @@ def get_posterior_parser():
     )
     group.add_argument(
         "--jax-padding",
-        choices=("bucket", "none", "max"),
+        choices=("bucket", "max"),
         default="bucket",
         help="How to pad the inputs of the JAX implementation, which is "
         "compiled once for each distinct input shape: to a multiple of 64 SNR "
-        "samples (bucket), not at all (none), or to 5 detectors and 1000 SNR "
-        "samples (max)",
+        "samples (bucket), or to 5 detectors and 1000 SNR samples (max)",
     )
     return parser
 

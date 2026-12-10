@@ -422,12 +422,11 @@ def localize(
         PSD conditioning by some matched filter pipelines.
     enable_jax : bool, optional
         Set to use the JAX implementation of BAYESTAR (default: false).
-    jax_padding : {'bucket', 'none', 'max'}, optional
+    jax_padding : {'bucket', 'max'}, optional
         How to pad the inputs of the JAX implementation, which is compiled
         once for each distinct input shape. 'bucket' pads the number of SNR
-        samples to a multiple of 64 (default). 'none' passes the inputs as
-        they are. 'max' pads to 5 detectors and 1000 SNR samples so that a
-        single compiled function serves all events.
+        samples to a multiple of 64 (default). 'max' pads to 5 detectors and
+        1000 SNR samples so that a single compiled function serves all events.
 
     Returns
     -------
@@ -508,9 +507,6 @@ def localize(
         if jax_padding == "bucket":
             nifos_padded = nifos
             nsamples_padded = -(-nsamples // _NSAMPLES_BLOCK) * _NSAMPLES_BLOCK
-        elif jax_padding == "none":
-            nifos_padded = nifos
-            nsamples_padded = nsamples
         elif jax_padding == "max":
             if nifos > _MAX_NIFOS or nsamples > _MAX_NSAMPLES:
                 raise ValueError(
@@ -539,14 +535,11 @@ def localize(
         horizons_padded = np.zeros((nifos_padded,), dtype=np.float32)
         horizons_padded[:nifos] = horizons
 
-        if jax_padding == "none":
-            ifo_mask = sample_mask = None
-        else:
-            ifo_mask = np.zeros((nifos_padded,), dtype=np.float32)
-            ifo_mask[:nifos] = 1.0
+        ifo_mask = np.zeros((nifos_padded,), dtype=np.float32)
+        ifo_mask[:nifos] = 1.0
 
-            sample_mask = np.zeros((nsamples_padded,), dtype=np.float32)
-            sample_mask[:nsamples] = 1.0
+        sample_mask = np.zeros((nsamples_padded,), dtype=np.float32)
+        sample_mask[:nsamples] = 1.0
 
         # Perform sky map calculation
         uniqs, skymap, log_bci, log_bsn = bsm_jax(
