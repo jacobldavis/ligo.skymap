@@ -390,6 +390,7 @@ def localize(
     f_high_truncate=0.95,
     rescale_loglikelihood=_RESCALE_LOGLIKELIHOOD,
     enable_jax=False,
+    jax_padding="bucket",
 ):
     """Localize a compact binary signal using the BAYESTAR algorithm.
 
@@ -419,6 +420,14 @@ def localize(
         Truncate the noise power spectral densities at this factor times the
         highest sampled frequency to suppress artifacts caused by incorrect
         PSD conditioning by some matched filter pipelines.
+    enable_jax : bool, optional
+        Set to use the JAX implementation of BAYESTAR (default: false).
+    jax_padding : {'bucket', 'none', 'max'}, optional
+        How to pad the inputs of the JAX implementation, which is compiled
+        once for each distinct input shape. 'bucket' pads the number of SNR
+        samples to a multiple of 64 (default). 'none' passes the inputs as
+        they are. 'max' pads to 5 detectors and 1000 SNR samples so that a
+        single compiled function serves all events.
 
     Returns
     -------
@@ -486,33 +495,58 @@ def localize(
 
         jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
         jax.config.update("jax_persistent_cache_enable_xla_caches", "true")
-        from ..jaxcore.local import _NSAMPLES_BLOCK, bsm_jax
+        from ..jaxcore.local import (
+            _MAX_NIFOS,
+            _MAX_NSAMPLES,
+            _NSAMPLES_BLOCK,
+            bsm_jax,
+        )
 
         # Add padding to use the compiled function
         nifos = len(toas)
         nsamples = snrs.shape[1]
-        nsamples_padded = -(-nsamples // _NSAMPLES_BLOCK) * _NSAMPLES_BLOCK
+        if jax_padding == "bucket":
+            nifos_padded = nifos
+            nsamples_padded = -(-nsamples // _NSAMPLES_BLOCK) * _NSAMPLES_BLOCK
+        elif jax_padding == "none":
+            nifos_padded = nifos
+            nsamples_padded = nsamples
+        elif jax_padding == "max":
+            if nifos > _MAX_NIFOS or nsamples > _MAX_NSAMPLES:
+                raise ValueError(
+                    "jax_padding='max' supports at most {} detectors and {} SNR "
+                    "samples, but the event has {} and {}".format(
+                        _MAX_NIFOS, _MAX_NSAMPLES, nifos, nsamples
+                    )
+                )
+            nifos_padded = _MAX_NIFOS
+            nsamples_padded = _MAX_NSAMPLES
+        else:
+            raise ValueError("Unknown jax_padding: {!r}".format(jax_padding))
 
-        snrs_padded = np.zeros((nifos, nsamples_padded, 2), dtype=np.float32)
+        snrs_padded = np.zeros((nifos_padded, nsamples_padded, 2), dtype=np.float32)
         snrs_padded[:nifos, :nsamples, :] = snrs
 
-        epochs_padded = np.zeros((nifos,), dtype=np.float32)
+        epochs_padded = np.zeros((nifos_padded,), dtype=np.float32)
         epochs_padded[:nifos] = toas
 
-        responses_padded = np.zeros((nifos, 3, 3), dtype=np.float32)
+        responses_padded = np.zeros((nifos_padded, 3, 3), dtype=np.float32)
         responses_padded[:nifos] = responses
 
-        locations_padded = np.zeros((nifos, 3), dtype=np.float32)
+        locations_padded = np.zeros((nifos_padded, 3), dtype=np.float32)
         locations_padded[:nifos] = locations
 
-        horizons_padded = np.zeros((nifos,), dtype=np.float32)
+        horizons_padded = np.zeros((nifos_padded,), dtype=np.float32)
         horizons_padded[:nifos] = horizons
 
-        ifo_mask = np.zeros((nifos,), dtype=np.float32)
-        ifo_mask[:nifos] = 1.0
+        if jax_padding == "none":
+            ifo_mask = sample_mask = None
+        else:
+            ifo_mask = np.zeros((nifos_padded,), dtype=np.float32)
+            ifo_mask[:nifos] = 1.0
 
-        sample_mask = np.zeros((nsamples_padded,), dtype=np.float32)
-        sample_mask[:nsamples] = 1.0
+            sample_mask = np.zeros((nsamples_padded,), dtype=np.float32)
+            sample_mask[:nsamples] = 1.0
 
         # Perform sky map calculation
         uniqs, skymap, log_bci, log_bsn = bsm_jax(

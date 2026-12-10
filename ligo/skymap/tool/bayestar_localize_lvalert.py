@@ -177,6 +177,7 @@ def main(args=None):
                     f_high_truncate=opts.f_high_truncate,
                     rescale_loglikelihood=opts.rescale_loglikelihood,
                     enable_jax=opts.enable_jax,
+                    jax_padding=opts.jax_padding,
                 )
                 if not opts.enable_multiresolution:
                     sky_map = rasterize(sky_map)

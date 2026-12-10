@@ -204,6 +204,7 @@ def main(args=None):
                     f_high_truncate=opts.f_high_truncate,
                     rescale_loglikelihood=opts.rescale_loglikelihood,
                     enable_jax=opts.enable_jax,
+                    jax_padding=opts.jax_padding,
                 )
                 sky_map.meta["objid"] = coinc_event_id
                 sky_map.meta["comment"] = ROW_ID_COMMENT

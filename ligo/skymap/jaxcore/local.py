@@ -34,6 +34,8 @@ from ligo.skymap.jaxcore.pixel import (
     bsm_pixel_prob_jax,
 )
 
+_MAX_NIFOS = 5
+_MAX_NSAMPLES = 1000
 _NSAMPLES_BLOCK = 64
 
 
